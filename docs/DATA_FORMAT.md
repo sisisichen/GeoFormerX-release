@@ -29,6 +29,13 @@ train/image/DL20001.png
 train/label/DL20001.bmp
 ```
 
+For paper training, keep only the audited `source_val` images in
+`val/image` or pass the ordered source-validation list via
+`train.py --source_val_ids FILE`. The `adaptation_pool` must not be used
+for checkpoint selection. Pass the ordered test list to
+`evaluate.py --split-file FILE` when available. The benchmark data and
+split IDs are available subject to the study's data-use conditions.
+
 ## Intensity modality
 
 The intensity input contains one independent information channel. Single-channel
@@ -79,7 +86,8 @@ undeclared color raises an error; nearest-color guessing is not used.
 - Stride: 128 pixels.
 - Tiles per source image: 3.
 - Prompt: fixed box `[0, 0, 256, 256]` for every tile.
-- Reconstruction: Hann-weighted logit averaging, then eight-class argmax.
+- Inference: horizontal-flip averaging, fixed class offsets, then
+  Hann-weighted logit reconstruction and eight-class argmax.
 
 ## Practical checks
 

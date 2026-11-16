@@ -453,6 +453,7 @@ class PavementMultiClassTileDB(Dataset):
         # ---- optional tile statistics for rare-class sampler / debug ----
         collect_tile_stats: bool = False,
         tile_stats_cache: bool = True,
+        image_ids: Optional[Sequence[str]] = None,
     ) -> None:
         super().__init__()
 
@@ -466,7 +467,7 @@ class PavementMultiClassTileDB(Dataset):
         self.box_jitter = int(box_jitter)
         self.tile_jitter = int(tile_jitter)
         self.collect_tile_stats = bool(collect_tile_stats)
-        self.tile_stats_cache = bool(tile_stats_cache)
+        self.tile_stats_cache = bool(tile_stats_cache) and image_ids is None
 
         # Backward-compatible focus crop defaults.
         self.use_crack_crop = bool(use_crack_crop)
@@ -514,6 +515,16 @@ class PavementMultiClassTileDB(Dataset):
         img_files.sort()
         if len(img_files) == 0:
             raise RuntimeError(f'No images found under {self.image_dir} (exts={PAV_IMG_EXTS})')
+        if image_ids is not None:
+            by_id = {os.path.splitext(filename)[0]: filename for filename in img_files}
+            if len(by_id) != len(img_files):
+                raise ValueError(f"Duplicate image stems under {self.image_dir}")
+            if not image_ids or len(set(image_ids)) != len(image_ids):
+                raise ValueError("The split must contain distinct image IDs")
+            missing = [image_id for image_id in image_ids if image_id not in by_id]
+            if missing:
+                raise ValueError(f"Split refers to {len(missing)} missing images in {self.image_dir}")
+            img_files = [by_id[image_id] for image_id in image_ids]
 
         for fn in img_files:
             img_path = os.path.join(self.image_dir, fn)
@@ -553,8 +564,8 @@ class PavementMultiClassTileDB(Dataset):
         )
 
     def _load_or_build_tile_stats(self) -> None:
-        cache_path = self._stats_cache_path()
-        if self.tile_stats_cache and os.path.exists(cache_path):
+        cache_path = self._stats_cache_path() if self.tile_stats_cache else None
+        if cache_path is not None and os.path.exists(cache_path):
             try:
                 obj = np.load(cache_path)
                 presence = obj['presence'].astype(np.uint8, copy=False)
@@ -588,7 +599,7 @@ class PavementMultiClassTileDB(Dataset):
             )
         self.tile_presence = np.stack(presence_rows, axis=0).astype(np.uint8, copy=False)
         self.tile_pixel_count = np.stack(pixel_rows, axis=0).astype(np.int32, copy=False)
-        if self.tile_stats_cache:
+        if cache_path is not None:
             np.savez_compressed(cache_path, presence=self.tile_presence, pixel_count=self.tile_pixel_count)
 
     def get_tile_presence_summary(self) -> Dict[str, object]:

@@ -73,6 +73,48 @@ def compute_epoch_lrs(
     return [max(min_lr, (min_lr + (float(b) - min_lr) * cosine) * lr_scale) for b in base_lrs]
 
 
+def compute_update_lrs(
+    base_lrs: List[float],
+    completed_updates: int,
+    total_updates: int,
+    schedule: str = "none",
+    warmup_updates: int = 0,
+    hold_updates: int = 0,
+    min_lr: float = 1e-6,
+    lr_scale: float = 1.0,
+) -> List[float]:
+    """Return the learning rates for the next optimizer update in the paper recipe."""
+    schedule = schedule.lower()
+    if schedule not in {"none", "cosine", "flatcosine"}:
+        raise ValueError(f"Unsupported lr schedule: {schedule}")
+    base_lrs = [float(base_lr) for base_lr in base_lrs]
+    if schedule == "none":
+        return [max(0.0, base_lr * lr_scale) for base_lr in base_lrs]
+
+    reference_lr = max(max(base_lrs, default=0.0), 1e-12)
+    min_lrs = [max(0.0, min_lr) * base_lr / reference_lr for base_lr in base_lrs]
+    step = max(0, int(completed_updates))
+    warmup_updates = max(0, int(warmup_updates))
+    if step < warmup_updates:
+        factor = (step + 1) / warmup_updates
+        return [max(floor, base_lr * factor * lr_scale) for base_lr, floor in zip(base_lrs, min_lrs)]
+
+    decay_start = warmup_updates
+    if schedule == "flatcosine":
+        decay_start += max(0, int(hold_updates))
+        if step < decay_start:
+            return [max(floor, base_lr * lr_scale) for base_lr, floor in zip(base_lrs, min_lrs)]
+
+    tail_updates = max(1, int(total_updates) - decay_start)
+    tail_index = min(step - decay_start, tail_updates - 1)
+    progress = tail_index / max(1, tail_updates - 1)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return [
+        max(floor, (floor + (base_lr - floor) * cosine) * lr_scale)
+        for base_lr, floor in zip(base_lrs, min_lrs)
+    ]
+
+
 def set_optimizer_lrs(optimizer: torch.optim.Optimizer, lrs: Iterable[float]) -> None:
     for group, lr in zip(optimizer.param_groups, lrs):
         group["lr"] = float(lr)

@@ -5,11 +5,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
 
-from geoformerx_recipe import base_stage_args, apply_ablation_variant
+from geoformerx_recipe import (
+    PATHWAY_VARIANTS,
+    TRAINING_OBJECTIVES,
+    apply_ablation_variant,
+    apply_training_objective,
+    base_stage_args,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -23,33 +31,48 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs", type=int, default=50, help="Number of epochs. Default: 50.")
     p.add_argument("--batch_size", type=int, default=28)
     p.add_argument("--seed", type=int, default=2028, help="Formal-run seed; the paper reports 2026, 2027, and 2028.")
+    p.add_argument("--source_val_ids", type=Path,
+                   help="Ordered source-validation image stems or filenames from val/image, one per line.")
     p.add_argument("--overwrite", action="store_true", help="Delete work_dir before training.")
     p.add_argument("--ablation", default="full", choices=["full", "no_range", "no_geometry_gate", "moe_adapter", "decoder_only"], help="Optional architecture-screening variant.")
+    p.add_argument("--pathway", default="V4", choices=PATHWAY_VARIANTS,
+                   help="V0–V4 auxiliary-input experiment; V4 is the full model.")
+    p.add_argument("--objective", default="full", choices=TRAINING_OBJECTIVES,
+                   help="Use the full objective or only the original CE–Dice term.")
     p.add_argument("--dry_run", action="store_true", help="Print resolved commands without executing them.")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.ablation != "full" and (args.pathway != "V4" or args.objective != "full"):
+        p.error("--pathway and --objective apply to the full G8-D0-S0 architecture")
+    if args.pathway != "V4" and args.objective != "full":
+        p.error("the matched V0–V3 runs use the full objective")
+    if (args.pathway != "V4" or args.objective != "full") and args.model_type != "vit_b":
+        p.error("the matched pathway and objective ablations use SAM ViT-B")
+    return args
 
 
-def run(cmd: list[str], title: str, dry_run: bool = False) -> None:
+def run(cmd: list[str], title: str, seed: int, dry_run: bool = False) -> None:
     print("\n" + "=" * 80)
     print(title)
     print("=" * 80)
-    print(" ".join(str(x) for x in cmd))
+    print(shlex.join(cmd))
     if dry_run:
         return
-    subprocess.run(cmd, check=True)
+    env = {**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":4096:8", "PYTHONHASHSEED": str(seed)}
+    subprocess.run(cmd, check=True, env=env)
 
 
 def main() -> None:
     args = parse_args()
     work_dir = Path(args.work_dir)
-    if args.overwrite and work_dir.exists():
+    if args.overwrite and not args.dry_run and work_dir.exists():
         shutil.rmtree(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        work_dir.mkdir(parents=True, exist_ok=True)
 
     base_ckpt = work_dir / "base" / "model_best.pth"
     final_ckpt = work_dir / "model_final.pth"
 
-    run(
+    command = apply_training_objective(
         apply_ablation_variant(base_stage_args(
             data_path=args.data_path,
             checkpoint=args.checkpoint,
@@ -60,8 +83,15 @@ def main() -> None:
             num_epochs=args.epochs,
             batch_size=args.batch_size,
             seed=args.seed,
-        ), args.ablation),
-        f"GeoFormerX-G8-D0-S0 training [{args.ablation}]",
+        ), args.ablation), args.objective
+    )
+    command.extend(["--pathway_variant", args.pathway])
+    if args.source_val_ids:
+        command.extend(["--source_val_ids", str(args.source_val_ids)])
+    run(
+        command,
+        f"GeoFormerX training [{args.ablation}, {args.pathway}, {args.objective}]",
+        seed=args.seed,
         dry_run=args.dry_run,
     )
 
@@ -79,6 +109,10 @@ def main() -> None:
         "seed": args.seed,
         "canonical_model": "GeoFormerX-G8-D0-S0",
         "ablation": args.ablation,
+        "pathway": args.pathway,
+        "objective": args.objective,
+        "cublas_workspace_config": ":4096:8",
+        "command": command,
     }
     if not args.dry_run:
         (work_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

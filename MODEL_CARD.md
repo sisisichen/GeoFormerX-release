@@ -3,9 +3,9 @@
 ## Model summary
 
 GeoFormerX-G8-D0-S0 is a parameter-efficient multimodal SAM ViT-B adaptation
-for extracting structured pavement condition information from paired
-grayscale-intensity and range-coded rasters. It produces eight-class semantic
-maps and machine-readable, class-indexed condition records.
+for multiclass pavement mapping from paired grayscale-intensity and range-coded
+rasters. It produces eight-class semantic maps. The evaluator can also export
+class-indexed image coverage for downstream research.
 
 The original SAM image and prompt encoders remain frozen. Trainable components
 are the G8 range-contribution module, one S0 static residual adapter in each of
@@ -81,6 +81,8 @@ pixels are excluded.
 - Three overlapping `256 x 256` tiles per `512 x 256` image, stride 128.
 - Horizontal-flip test-time augmentation: original and reflected predictions
   are restored to the same orientation and their logits are averaged 1:1.
+- Fixed offsets of 0.02, 0.01, and 0.02 are added to the Crack, Road Marking,
+  and Expansion Joint logits, respectively.
 - The resulting eight-class tile logits are multiplied by a two-dimensional
   Hann window, accumulated at complete-image coordinates, and divided by the
   accumulated weights before the final argmax.
@@ -108,25 +110,20 @@ surface-group CE over Pothole/Patch at weight 0.05. Exact definitions are in
 
 ## Evaluation summary
 
-For the fixed seed-2028 comparison on the 1,000-image test split, GeoFormerX
-obtained foreground macro Dice 0.7605, mIoU 0.6910, macro F1 0.7889,
-Boundary-F1 0.7154, and seam-region Dice 0.7659. Across three formal seeds, test
-foreground macro Dice was 0.7633 +/- 0.0053.
+For the seven-method comparison on 1,000 fixed test images, GeoFormerX
+seed 2028 obtained foreground macro Dice 0.7605, Boundary-F1 0.7154, and
+seam-region Dice 0.7659. Across three training seeds, test foreground macro Dice
+was 0.7633 ± 0.0053. Paired class analysis found that Crack accounted for most
+of the net macro Dice gain over intensity-only FrozenSAM and SegFormer-B2.
+CMX had a higher macro Dice point estimate (0.7763); its paired interval
+against GeoFormerX includes zero. GeoFormerX Pothole Dice was 0.4686 with a
+wide pointwise 95% interval [0.1294, 0.8061] and only 19 positive test images.
 
-Paired image-level statistical analysis showed significant improvements over
-matched intensity-only FrozenSAM and SegFormer-B2. The difference from CMX was
-inconclusive; therefore, the model is described as a parameter-efficient
-competitive alternative, not an unqualified state-of-the-art winner.
-
-GeoFormerX complete-image latency is `106.6 ms/image` on one NVIDIA RTX 4090 D
-in FP32. The mean includes intensity/range reading and preprocessing, the three
-overlapping tiles, original and horizontal-flip forwards, inverse flipping,
-1:1 TTA logit fusion, Hann-weighted reconstruction, final argmax, and a final
-CUDA synchronization. It excludes ground-truth reading, metric computation,
-foreground-probability export, optional diagnostic collection, and
-prediction-PNG saving. All 1,000 images were averaged without removing the
-first image as a warm-up. This is software inference latency rather than field
-end-to-end throughput.
+On an RTX 4090 D, GeoFormerX took 59.7 ± 3.5 ms per image across five warmed
+FP32 deployment passes, with 522.6 MiB peak allocated CUDA memory. Its full
+inference file was 351.4 MiB; the additional task file was 20.7 MiB with the
+shared SAM checkpoint available. See the [paper tables](docs/PAPER_RESULTS_2026_11.md)
+for benchmark, ablation, expert agreement, and resource details.
 
 ## Limitations
 
@@ -134,8 +131,8 @@ end-to-end throughput.
   invalid-value convention, and verified metrological registration.
 - Results are within-dataset only; no independent device, region, road section,
   or acquisition campaign is evaluated.
-- No range-correspondence perturbation experiment was performed, so robustness
-  to range/intensity misregistration has not been quantified.
+- Permuting whole range images substantially reduced accuracy in V3 and V4.
+  This experiment does not quantify sensitivity to small registration errors.
 - Baseline optimization variability was not estimated beyond one prespecified
   run per comparator.
 - Pothole is extremely rare in PaIR-Pave10K, so rare-class estimates require

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -64,6 +65,8 @@ def test_canonical_evaluation_command_contains_final_protocol() -> None:
     assert _value(command, "--collect_debug") == "0"
     assert _value(command, "--tile_size") == "256"
     assert _value(command, "--tile_stride") == "128"
+    assert _value(command, "--class_logit_bias_map") == "1:0.02,5:0.01,6:0.02"
+    assert _value(command, "--paper_runtime") == "1"
 
 
 def test_hflip_logits_are_unflipped_before_equal_merge() -> None:
@@ -115,7 +118,7 @@ def test_canonical_timing_includes_input_loading_and_cuda_sync() -> None:
     synchronization = "torch.cuda.synchronize(device)"
     stop = "infer_times.append(time.perf_counter() - t0)"
     probability = "prob_fg = foreground_probabilities_from_logits(reconstructed_logits)"
-    reference_load = "if gt is None:\n            gt = load_reference_label(lbl_dir, name)"
+    reference_load = "if gt is None:\n            gt = load_reference_label(lbl_dir, name, strict=paper_runtime)"
 
     start_index = EVALUATOR_SOURCE.index(start)
     assert start_index < EVALUATOR_SOURCE.index(intensity_load, start_index)
@@ -149,7 +152,7 @@ def test_protocol_manifest_is_complete_and_canonical(tmp_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert manifest_path.name == "resolved_evaluation_protocol.json"
-    assert manifest["protocol_name"] == "GeoFormerX_final_paper_evaluation_v1"
+    assert manifest["protocol_name"] == "GeoFormerX_final_paper_evaluation_v2"
     assert manifest["tta_horizontal_flip"] is True
     assert manifest["tta_merge"] == "0.5_original_plus_0.5_unflipped_hflip"
     assert manifest["blend"] == "hann"
@@ -164,6 +167,11 @@ def test_protocol_manifest_is_complete_and_canonical(tmp_path: Path) -> None:
     assert "cuda_synchronization" in manifest["timing_includes"]
     assert "reference_mask_loading" in manifest["timing_excludes"]
     assert manifest["canonical"] is True
+    assert manifest["paper_reproduction_eligible"] is False
+    assert manifest["pathway_variant"] == "V4"
+    assert manifest["class_logit_offsets"] == {"1": 0.02, "5": 0.01, "6": 0.02}
+    assert manifest["runtime_policy"]["cuda_matmul_tf32"] is False
+    assert manifest["runtime_policy"]["cudnn_tf32"] is True
     assert manifest["evaluator_file_sha256"]
     assert manifest["config_sha256"]
     assert manifest["checkpoint_sha256"]
@@ -183,3 +191,78 @@ def test_noncanonical_override_prints_explicit_warning(capsys) -> None:
     assert canonical is False
     assert "NONCANONICAL_EVALUATION_PROTOCOL" in output
     assert "must not be labeled" in output
+
+
+def test_legacy_and_mismatched_q_are_not_canonical() -> None:
+    inputs = ("data", "sam", "model.pth", "eval")
+    legacy = evaluation_args(*inputs, protocol="legacy")
+    assert _value(legacy, "--class_logit_bias_map") == ""
+    assert not evaluate.is_canonical_evaluation(legacy)
+    mismatch = evaluation_args(*inputs, pathway="V4", range_donor_map="donors.csv")
+    assert not evaluate.is_canonical_evaluation(mismatch)
+
+
+def test_evaluator_exports_ordered_counts_and_unmasked_prediction(tmp_path, monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    from PIL import Image
+
+    import _evaluate_core as core
+    from pavement_config import CLASS_COLORS
+
+    class NearBackground(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.batches = []
+
+        def forward(self, batch):
+            tiles = batch["img"]
+            self.batches.append(tiles.clone())
+            assert tiles.shape == (3, 2, 256, 256)
+            np.testing.assert_array_equal(batch["box"].numpy(), [[0, 0, 256, 256]] * 3)
+            logits = torch.full((3, 7, 256, 256), -1.0)
+            logits[:, 0] = -0.015
+            return logits
+
+    data = tmp_path / "data"
+    intensity_dir = data / "test" / "image"
+    label_dir = data / "test" / "label"
+    range_dir = data / "3Ddate"
+    for path in (intensity_dir, label_dir, range_dir):
+        path.mkdir(parents=True)
+
+    for sample, image_id in enumerate(("DL2D00000001", "DL2D00000002")):
+        intensity = np.tile(np.arange(512, dtype=np.uint8), (256, 1))
+        Image.fromarray(intensity).save(intensity_dir / f"{image_id}.png")
+        Image.fromarray(intensity + sample).save(range_dir / f"DL3D{image_id[4:]}.png")
+        reference = np.full((256, 512, 3), CLASS_COLORS[sample], dtype=np.uint8)
+        if sample == 0:
+            reference[0, 0] = [0, 140, 90]
+        Image.fromarray(reference).save(label_dir / f"{image_id}.bmp")
+
+    split_file = tmp_path / "test.txt"
+    split_file.write_text("DL2D00000002.png\nDL2D00000001\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    command = evaluation_args(
+        str(data), "unused-sam", "unused-task-state", str(out_dir), device="cpu",
+        split_file=str(split_file),
+    )
+    model = NearBackground()
+    monkeypatch.setattr(sys, "argv", command[1:] + ["--save_paper_outputs", "0"])
+    monkeypatch.setattr(core, "build_model", lambda args: model)
+    monkeypatch.setattr(core, "configure_paper_runtime", lambda device: None)
+    core.main()
+
+    assert len(model.batches) == 4
+    for original, reflected in zip(model.batches[::2], model.batches[1::2]):
+        torch.testing.assert_close(reflected, torch.flip(original, dims=(3,)))
+    with np.load(out_dir / "per_image_confusion.npz", allow_pickle=False) as counts:
+        assert counts["image_ids"].tolist() == ["DL2D00000002", "DL2D00000001"]
+        assert counts["confusion"][0, 1, 1] == 256 * 512
+        assert counts["confusion"][1, 0, 1] == 256 * 512 - 1
+        assert counts["ignore_pixels"].tolist() == [0, 1]
+        assert counts["seam_confusion"][0, 1, 1] == 3 * 17 * 256
+        assert counts["boundary"][0, 2, 1] == 0  # perfect prediction has no boundary FP
+        assert counts["boundary"][1, 2, 1] > 0
+        np.testing.assert_array_equal(counts["confusion"].sum(axis=0), np.load(out_dir / "confusion_matrix.npy"))
+    with Image.open(out_dir / "pred_label" / "DL2D00000001.png") as result:
+        assert result.getpixel((0, 0)) == 1  # ignore is for metrics, not the raw map

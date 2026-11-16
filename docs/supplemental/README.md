@@ -1,6 +1,7 @@
 # GeoFormerX Supplemental Material
 
-This directory contains the supplemental material accompanying the manuscript:
+This directory preserves the supplemental material for the August 2026
+manuscript revision:
 
 **GeoFormerX: Parameter-efficient multimodal foundation-model adaptation for structured pavement condition information extraction**
 
@@ -25,4 +26,6 @@ Expected SHA-256:
 
 ## Scope
 
-This repository-hosted material accompanies the journal manuscript and is provided for transparent review and reproducibility. It does not add new experiments or modify the numerical results reported in the manuscript.
+For the November 2026 revision's current results and evaluation protocol,
+see [paper results](../PAPER_RESULTS_2026_11.md) and
+[evaluation protocol](../EVALUATION_PROTOCOL.md).

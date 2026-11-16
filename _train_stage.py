@@ -63,7 +63,7 @@ import matplotlib.pyplot as plt
 from segment_anything import sam_model_registry, sam_model_checkpoint
 from segment_anything.utils.transforms import ResizeLongestSide
 from model import GeoFormerX
-from data.dataset import PavementMultiClassTileDB
+from data.dataset import PAV_IMG_EXTS, PavementMultiClassTileDB
 from utils.multiclass_loss import multiclass_total_loss, logits_with_bg, foreground_mdice_hard
 from utils.multiclass_metrics import confusion_matrix, per_class_metrics_from_cm, boundary_f1_per_class
 from utils.publication_outputs import nanmean, plot_expert_heatmap, plot_training_curves, write_csv
@@ -77,6 +77,7 @@ from utils.train_runtime import (
     restore_model_state,
     get_base_lrs,
     compute_epoch_lrs,
+    compute_update_lrs,
     set_optimizer_lrs,
     clip_grad_norm_and_get,
     gradients_finite,
@@ -113,16 +114,21 @@ def dice_batch(pred_bin: torch.Tensor, gt_bin: torch.Tensor, eps: float = 1e-6) 
     return dice
 
 
-def set_global_seed(seed: int) -> None:
-    """Initialize the formal-run RNGs from one explicit seed."""
+def seed_rngs(seed: int) -> None:
+    """Seed the RNGs used by model initialization, sampling and focused crops."""
     seed = int(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.empty_cache()
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
+
+
+def set_global_seed(seed: int) -> None:
+    """Initialize the formal-run RNGs and configure deterministic cuDNN."""
+    torch.cuda.empty_cache()
+    seed_rngs(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
 
@@ -445,11 +451,19 @@ parser.add_argument("--sam_image_size", type=int, default=256,
 parser.add_argument("--task_name", type=str, default="geoformerx")
 parser.add_argument("--method", type=str, default="geoformerx", choices=["geoformerx"])
 parser.add_argument("--seed", type=int, default=2028, help="Formal-run seed (2026, 2027, or 2028 in the manuscript).")
+parser.add_argument("--data_seed", type=int, default=None,
+                    help="Reset the data RNGs to this seed after model initialization.")
+parser.add_argument("--paper_runtime", type=int, choices=[0, 1], default=0,
+                    help="Use the deterministic PyTorch and TF32 settings of the formal training runs.")
 parser.add_argument("--bottleneck_dim", type=int, default=16)
 parser.add_argument("--embedding_dim", type=int, default=16)
 parser.add_argument("--expert_num", type=int, default=8)
 parser.add_argument("--fusion_gate_variant", type=str, default="G8", choices=["G8", "G4", "G0"],
                     help="Range-contribution gate used by the fusion module.")
+parser.add_argument("--pathway_variant", default="V4", choices=["V0", "V1", "V2", "V3", "V4"],
+                    help="Auxiliary-input pathway for the matched five-configuration study.")
+parser.add_argument("--source_val_ids", default=None,
+                    help="Ordered source-validation image stems or filenames, one per line, from val/image.")
 parser.add_argument("--adapter_variant", type=str, default="S0", choices=["M0", "S0", "A0"],
                     help="Encoder adaptation: routed MoE (M0), static residual adapter (S0), or decoder-only (A0).")
 parser.add_argument("--static_bottleneck_dim", type=int, default=42,
@@ -619,7 +633,9 @@ parser.add_argument("--amp_backoff", type=float, default=0.5,
 parser.add_argument("--amp_growth_interval", type=int, default=2000,
                     help="GradScaler growth interval.")
 parser.add_argument("--lr_schedule", type=str, default="flatcosine", choices=["none", "cosine", "flatcosine"],
-                    help="epoch-wise lr schedule. flatcosine keeps the base lr for a while, then decays near the end; better when you want the best model near epoch 50.")
+                    help="Learning-rate schedule. Flat cosine holds the base LR before cosine decay.")
+parser.add_argument("--lr_schedule_unit", default="epoch", choices=["epoch", "update"],
+                    help="Use the legacy epoch scheduler or the paper's optimizer-update scheduler.")
 parser.add_argument("--warmup_epochs", type=int, default=2,
                     help="number of warmup epochs for lr schedule (default: 2)")
 parser.add_argument("--hold_epochs", type=int, default=0,
@@ -771,8 +787,14 @@ parser.add_argument("--init_from", type=str, default=None,
 
 
 def main(args):
-    set_global_seed(int(getattr(args, 'seed', 2028)))
     device = torch.device(args.device)
+    if args.paper_runtime:
+        if device.type == "cuda" and os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8":
+            raise RuntimeError("Set CUBLAS_WORKSPACE_CONFIG=:4096:8 before starting paper training.")
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = True
+    set_global_seed(int(getattr(args, 'seed', 2028)))
 
     checkpoint = join(args.checkpoint, sam_model_checkpoint[args.model_type])
     sam_model = sam_model_registry[args.model_type](
@@ -798,6 +820,7 @@ def main(args):
             fusion_hidden=int(getattr(args, 'fusion_hidden', 16)),
             fusion_mode=str(getattr(args, 'fusion_mode', 'global')),
             fusion_gate_variant=str(getattr(args, 'fusion_gate_variant', 'G8')),
+            pathway_variant=args.pathway_variant,
             adapter_variant=str(getattr(args, 'adapter_variant', 'S0')),
             static_bottleneck_dim=int(getattr(args, 'static_bottleneck_dim', 42)),
             use_logit_refiner=bool(int(getattr(args, 'use_logit_refiner', 0)) == 1),
@@ -864,6 +887,10 @@ def main(args):
             model.module.load_parameters(init_ckpt)
         logger.info('init_from loaded. Shared weights restored; optimizer/epoch are fresh.')
 
+    if args.data_seed is not None:
+        # Starting from the same data RNG state keeps matched ablations independent of model init.
+        seed_rngs(args.data_seed)
+
     apply_train_scope(model, args, logger=logger)
     logger.info("Number of trainable parameters after train_scope: %d" % (sum(p.numel() for p in model.parameters() if p.requires_grad)))
 
@@ -912,7 +939,7 @@ def main(args):
         tile_jitter=int(getattr(args, 'tile_jitter', 0)),
         cache_size=int(getattr(args, "train_cache_size", 0)),
         collect_tile_stats=collect_train_tile_stats,
-        tile_stats_cache=True,
+        tile_stats_cache=not args.paper_runtime,
     )
     logger.info(f"Number of training tiles: {len(train_dataset)}")
     if collect_train_tile_stats:
@@ -971,6 +998,12 @@ def main(args):
 
     train_dataloader = build_train_dataloader_for_epoch(active_epoch_cfg, log_change=True)
 
+    source_val_ids = None
+    if args.source_val_ids:
+        with open(args.source_val_ids, encoding="utf-8-sig") as split_file:
+            source_val_ids = [line.strip() for line in split_file if line.strip()]
+        source_val_ids = [os.path.splitext(image_id)[0] if image_id.lower().endswith(PAV_IMG_EXTS)
+                          else image_id for image_id in source_val_ids]
     val_dataset = PavementMultiClassTileDB(
         data_root=args.data_path,
         split="val",
@@ -989,7 +1022,8 @@ def main(args):
         tile_jitter=0,
         cache_size=int(getattr(args, "val_cache_size", 0)),
         collect_tile_stats=bool(int(getattr(args, 'debug_epoch_json', 0)) == 1),
-        tile_stats_cache=True,
+        tile_stats_cache=not args.paper_runtime,
+        image_ids=source_val_ids,
     )
     logger.info(f"Number of validation tiles: {len(val_dataset)}")
     val_dataloader = DataLoader(
@@ -1007,6 +1041,9 @@ def main(args):
     box_transform = ResizeLongestSide(img_size)
 
     num_epochs = args.num_epochs
+    schedule_by_update = args.lr_schedule_unit == "update"
+    updates_per_epoch = len(train_dataloader)
+    committed_updates = 0
     start_epoch = 0
     best_loss = 1e10
     best_dsc = 0
@@ -1037,6 +1074,9 @@ def main(args):
     if resume_path is not None:
         logger.info(f'Loading resume checkpoint: {resume_path}')
         checkpoint = torch.load(resume_path, map_location=device)
+        stored_pathway = checkpoint.get('model_cfg', {}).get('pathway_variant')
+        if stored_pathway is not None and stored_pathway != args.pathway_variant:
+            raise ValueError(f"Checkpoint pathway {stored_pathway} does not match {args.pathway_variant}")
         if 'epoch' in checkpoint:
             start_epoch = int(checkpoint['epoch']) + 1
         if 'model' in checkpoint:
@@ -1053,6 +1093,11 @@ def main(args):
             lr_scale = float(checkpoint.get("train_state", {}).get("lr_scale", 1.0))
         except Exception:
             lr_scale = 1.0
+        if schedule_by_update:
+            committed_updates = checkpoint.get("train_state", {}).get("optimizer_updates")
+            if not isinstance(committed_updates, int) or committed_updates < 0:
+                raise ValueError("The update scheduler requires a checkpoint with an optimizer-update count. "
+                                 "Use the latest checkpoint from an update-scheduled run or start a new run.")
 
     scaler = None
     amp_scale_value = float(getattr(args, 'amp_init_scale', 65536.0))
@@ -1099,22 +1144,29 @@ def main(args):
 
     base_lrs = get_base_lrs(optimizer)
 
+    def _set_current_lrs(epoch: int) -> None:
+        if schedule_by_update:
+            current_lrs = compute_update_lrs(
+                base_lrs, committed_updates, num_epochs * updates_per_epoch,
+                schedule=args.lr_schedule,
+                warmup_updates=args.warmup_epochs * updates_per_epoch,
+                hold_updates=args.hold_epochs * updates_per_epoch,
+                min_lr=args.min_lr, lr_scale=lr_scale,
+            )
+        else:
+            current_lrs = compute_epoch_lrs(
+                base_lrs, epoch, num_epochs, schedule=args.lr_schedule,
+                warmup_epochs=args.warmup_epochs, hold_epochs=args.hold_epochs,
+                min_lr=args.min_lr, lr_scale=lr_scale,
+            )
+        set_optimizer_lrs(optimizer, current_lrs)
+
     def _reset_optimizer_for_epoch(cur_epoch: int, reset_scaler: bool = False):
         nonlocal optimizer, scaler, amp_scale_value
         optimizer = build_optimizer(model, args)
         for group, base_lr in zip(optimizer.param_groups, base_lrs):
             group["initial_lr"] = float(base_lr)
-        cur_lrs = compute_epoch_lrs(
-            base_lrs=base_lrs,
-            epoch=cur_epoch,
-            num_epochs=num_epochs,
-            schedule=str(getattr(args, "lr_schedule", "none")),
-            warmup_epochs=int(getattr(args, "warmup_epochs", 0)),
-            hold_epochs=int(getattr(args, "hold_epochs", 0)),
-            min_lr=float(getattr(args, "min_lr", 1e-6)),
-            lr_scale=float(lr_scale),
-        )
-        set_optimizer_lrs(optimizer, cur_lrs)
+        _set_current_lrs(cur_epoch)
         if args.use_amp and (reset_scaler or scaler is None):
             scaler = _build_grad_scaler(amp_scale_value)
 
@@ -1165,17 +1217,7 @@ def main(args):
                 torch.cuda.reset_peak_memory_stats(device)
             except Exception:
                 pass
-        epoch_lrs = compute_epoch_lrs(
-            base_lrs=base_lrs,
-            epoch=epoch,
-            num_epochs=num_epochs,
-            schedule=str(getattr(args, "lr_schedule", "none")),
-            warmup_epochs=int(getattr(args, "warmup_epochs", 0)),
-            hold_epochs=int(getattr(args, "hold_epochs", 0)),
-            min_lr=float(getattr(args, "min_lr", 1e-6)),
-            lr_scale=float(lr_scale),
-        )
-        set_optimizer_lrs(optimizer, epoch_lrs)
+        _set_current_lrs(epoch)
         lr = optimizer.param_groups[0]['lr']
 
         # ==========================
@@ -1476,12 +1518,16 @@ def main(args):
                 continue
 
             if args.use_amp:
+                scale_before_step = float(scaler.get_scale()) if schedule_by_update else None
                 scaler.step(optimizer)
                 scaler.update()
                 try:
                     amp_scale_value = float(scaler.get_scale())
                 except Exception:
                     pass
+                if scale_before_step is not None and amp_scale_value < scale_before_step:
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
             else:
                 optimizer.step()
 
@@ -1491,6 +1537,10 @@ def main(args):
                 if epoch_aborted:
                     break
                 continue
+
+            if schedule_by_update:
+                committed_updates += 1
+                _set_current_lrs(epoch)
 
             if model_ema is not None and epoch >= int(getattr(args, 'ema_start_epoch', 0)):
                 model_ema.update(model.module)
@@ -1639,6 +1689,7 @@ def main(args):
                 'fusion_mode': str(getattr(args, 'fusion_mode', 'global')), 'use_fusion_2d3d': int(getattr(args, 'use_fusion_2d3d', 1)), 'moe_style_scale': float(getattr(args, 'moe_style_scale', 0.25)), 'lr_schedule': str(getattr(args, 'lr_schedule', 'none')), 'hold_epochs': int(getattr(args, 'hold_epochs', 0)),
             },
             'model_cfg': {
+                'pathway_variant': args.pathway_variant,
                 'sam_image_size': int(getattr(args, 'sam_image_size', 256)),
                 'fusion_gate_variant': str(getattr(args, 'fusion_gate_variant', 'G8')),
                 'adapter_variant': str(getattr(args, 'adapter_variant', 'S0')),
@@ -1669,6 +1720,7 @@ def main(args):
             'force_preassign': False,
             'train_state': {
                 'lr_scale': float(lr_scale),
+                'optimizer_updates': committed_updates if schedule_by_update else None,
             },
         }
         if model_ema is not None:
@@ -1839,6 +1891,7 @@ def main(args):
                             'val_cm_mdice': float(epoch_dsc_cm),
                             'ema_used': bool(use_ema_eval),
                             'model_cfg': {
+                                'pathway_variant': args.pathway_variant,
                                 'sam_image_size': int(getattr(args, 'sam_image_size', 256)),
                                 'fusion_gate_variant': str(getattr(args, 'fusion_gate_variant', 'G8')),
                                 'adapter_variant': str(getattr(args, 'adapter_variant', 'S0')),
@@ -1948,6 +2001,7 @@ def main(args):
                     'val_cm_mdice': float(epoch_dsc_cm),
                     'ema_used': bool(use_ema_eval),
                     'model_cfg': {
+                        'pathway_variant': args.pathway_variant,
                         'sam_image_size': int(getattr(args, 'sam_image_size', 256)),
                         'fusion_gate_variant': str(getattr(args, 'fusion_gate_variant', 'G8')),
                         'adapter_variant': str(getattr(args, 'adapter_variant', 'S0')),

@@ -5,8 +5,8 @@ Key design
 ----------
 - Input images are 512x256 (W x H). We tile them online into 256x256.
 - The model outputs 7 foreground-class logits in one forward (classes 1..7).
-- Canonical evaluation averages original and horizontal-flip logits, performs
-  Hann-weighted complete-image logit reconstruction, and then applies argmax.
+- Canonical evaluation averages original and horizontal-flip logits, applies
+  the fixed class offsets, reconstructs with Hann weighting, and applies argmax.
 
 This script:
   1) loads the trained checkpoint (MoE GeoFormerX + 2D/3D fusion)
@@ -22,7 +22,10 @@ Use --prompt_mode full (default) to avoid any GT leakage (no gt_box).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import pickle
+import random
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -33,6 +36,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from segment_anything import sam_model_registry
+from geoformerx_recipe import PAPER_FORMAL_CHECKPOINT_SHA256
 from model.geoformerx import GeoFormerX
 
 # Same checkpoint naming as training scripts
@@ -59,7 +63,6 @@ from pavement_config import (
 from utils.multiclass_metrics import (
     confusion_matrix,
     per_class_metrics_from_cm,
-    boundary_f1_per_class,
     overall_metrics_from_cm,
     freq_weighted_iou,
 )
@@ -70,6 +73,7 @@ from utils.condition_records import (
     build_condition_record,
     condition_record_csv_row,
 )
+from utils.paper_evaluation import boundary_counts, boundary_f1_from_counts, load_range_donors, ordered_images
 from utils.publication_outputs import (
     count_parameters, error_overlay, foreground_mdice_from_cm, nanmean,
     plot_alpha_hist, plot_expert_heatmap, save_json, save_qual_panel,
@@ -109,6 +113,8 @@ def parse_class_path_map(s: str):
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument('--data_path', type=str, required=True, help='Dataset root. Expect {split}/image, {split}/label, and 3Ddate/..')
+    p.add_argument('--split_file', help='Use image membership and order from this text file.')
+    p.add_argument('--range_donor_map', help='Use the supplied recipient/donor CSV for V3 or V4.')
     p.add_argument('--checkpoint', type=str, required=True, help='SAM checkpoint dir (contains sam_vit_*.pth)')
     p.add_argument('--model_type', type=str, default='vit_b', choices=['vit_b', 'vit_l', 'vit_h'])
     p.add_argument('--sam_image_size', type=int, default=0,
@@ -127,6 +133,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--fusion_hidden', type=int, default=16)
     p.add_argument('--fusion_mode', type=str, default='auto', choices=['auto', 'global', 'hybrid', 'fixed'])
     p.add_argument('--fusion_gate_variant', type=str, default='auto', choices=['auto', 'G8', 'G4', 'G0'])
+    p.add_argument('--pathway_variant', type=str, default='V4', choices=['V0', 'V1', 'V2', 'V3', 'V4'])
     p.add_argument('--adapter_variant', type=str, default='auto', choices=['auto', 'M0', 'S0', 'A0'])
     p.add_argument('--static_bottleneck_dim', type=int, default=42)
     p.add_argument('--use_logit_refiner', type=int, default=-1, help='-1:auto detect from checkpoint, 0:disable, 1:enable')
@@ -164,7 +171,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--device_ids', type=int, nargs='+', default=[0])
 
     p.add_argument('--ckpt', type=str, required=True, help='Trained model checkpoint (.pth)')
+    p.add_argument('--trust_checkpoint', action='store_true', help='Allow loading trusted legacy checkpoint metadata.')
     p.add_argument('--prefer_ema', type=int, default=0, choices=[0, 1], help='1: prefer ema_model in checkpoints when available.')
+    p.add_argument('--paper_runtime', type=int, default=0, choices=[0, 1],
+                   help='1: use the paper FP32/runtime policy, exact palette, and require EMA weights.')
     p.add_argument('--ckpt_secondary', type=str, default='', help='Optional secondary checkpoint for class-wise logit fusion.')
     p.add_argument('--secondary_class_weight_map', type=str, default='',
                    help='Per-class weight for secondary checkpoint fusion, e.g. 1:0.8,5:0.4,6:0.4')
@@ -245,15 +255,24 @@ def full_box(tile: int) -> np.ndarray:
     return np.array([0, 0, tile, tile], dtype=np.float32)
 
 
-def load_reference_label(lbl_dir: Path, name: str) -> np.ndarray:
-    """Load one strict palette label for evaluation, outside canonical timing."""
+def load_reference_label(lbl_dir: Path, name: str, strict: bool = False) -> np.ndarray:
+    """Load one label for evaluation, outside canonical timing."""
     gt_path = lbl_dir / f"{name}.bmp"
     if not gt_path.exists():
         gt_candidates = list(lbl_dir.glob(f"{name}.*"))
         if len(gt_candidates) == 0:
             raise FileNotFoundError(f'GT label not found for {name}')
         gt_path = gt_candidates[0]
-    gt_rgb = np.array(Image.open(gt_path).convert('RGB'), dtype=np.uint8)
+    with Image.open(gt_path) as image:
+        gt_rgb = np.array(image.convert('RGB'), dtype=np.uint8)
+    if strict:
+        result = np.full(gt_rgb.shape[:2], 254, dtype=np.uint8)
+        for class_id, color in enumerate(CLASS_COLORS):
+            result[np.all(gt_rgb == color, axis=2)] = class_id
+        result[np.all(gt_rgb == [0, 140, 90], axis=2)] = PAV_IGNORE_INDEX
+        if (result == 254).any():
+            raise ValueError(f'Unexpected mask color(s) in {gt_path}')
+        return result
     return rgb_to_label_nearest(
         gt_rgb, dist_threshold=PAV_DIST_THRESHOLD, ignore_index=PAV_IGNORE_INDEX
     )
@@ -318,6 +337,58 @@ def label_to_color(label: np.ndarray) -> np.ndarray:
     return out
 
 
+def configure_paper_runtime(device: torch.device, seed: int = 2028) -> None:
+    if device.type == 'cuda' and os.environ.get('CUBLAS_WORKSPACE_CONFIG') != ':4096:8':
+        raise RuntimeError('Set CUBLAS_WORKSPACE_CONFIG=:4096:8 before starting Python, or use evaluate.py.')
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if device.type == 'cuda':
+        torch.cuda.manual_seed_all(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = True
+
+
+def _load_paper_task_state(model: GeoFormerX, state: dict) -> None:
+    """Require every task tensor (including normalization buffers) to load."""
+    expected = model.save_parameters()
+    current = model.state_dict()
+    missing = expected.keys() - state.keys()
+    unexpected = state.keys() - current.keys()
+    incompatible = {
+        name for name in state.keys() & current.keys()
+        if not isinstance(state[name], torch.Tensor)
+        or (state[name].shape, state[name].dtype) != (current[name].shape, current[name].dtype)
+    }
+    if missing or unexpected or incompatible:
+        raise ValueError(
+            'Checkpoint task state does not match the model: '
+            f'missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}, '
+            f'incompatible={sorted(incompatible)[:5]}'
+        )
+    current.update(state)
+    model.load_state_dict(current, strict=True)
+
+
+def _read_task_checkpoint(path: str, trusted: bool = False) -> dict:
+    try:
+        return torch.load(path, map_location='cpu', weights_only=True)
+    except pickle.UnpicklingError as error:
+        with open(path, 'rb') as stream:
+            if not trusted:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+                trusted = digest.hexdigest() == PAPER_FORMAL_CHECKPOINT_SHA256
+            if not trusted:
+                raise ValueError('Checkpoint metadata needs unrestricted loading. Use --trust-checkpoint only for a checkpoint you trust.') from error
+            stream.seek(0)
+            return torch.load(stream, map_location='cpu', weights_only=False)
+
+
 def build_model(
     args: argparse.Namespace,
     ckpt_path: str | None = None,
@@ -325,10 +396,11 @@ def build_model(
     state_override: dict | None = None,
     cfg_override: dict | None = None,
 ) -> torch.nn.Module:
+    paper_runtime = int(getattr(args, 'paper_runtime', 0)) == 1
     sam_ckpt = os.path.join(args.checkpoint, sam_model_checkpoint[args.model_type])
     if not os.path.exists(sam_ckpt):
         cand = list(Path(args.checkpoint).glob('*.pth'))
-        if len(cand) == 0:
+        if paper_runtime or len(cand) == 0:
             raise FileNotFoundError(f'No SAM checkpoint found under {args.checkpoint}')
         sam_ckpt = str(cand[0])
 
@@ -339,9 +411,13 @@ def build_model(
         model_cfg = dict(cfg_override or {})
     else:
         ckpt_path = str(args.ckpt if ckpt_path is None else ckpt_path)
-        ckpt = torch.load(ckpt_path, map_location='cpu')
-        if isinstance(ckpt, dict) and prefer_ema == 1 and ('ema_model' in ckpt):
+        ckpt = _read_task_checkpoint(ckpt_path, trusted=getattr(args, 'trust_checkpoint', False))
+        if isinstance(ckpt, dict) and prefer_ema == 1 and isinstance(ckpt.get('ema_model'), dict):
             model_state = ckpt['ema_model']
+        elif paper_runtime:
+            if not (isinstance(ckpt, dict) and ckpt.get('ema_used') is True and isinstance(ckpt.get('model'), dict)):
+                raise ValueError('Paper evaluation requires a checkpoint containing selected EMA weights. Use --protocol legacy to evaluate a raw checkpoint.')
+            model_state = ckpt['model']
         else:
             model_state = ckpt['model'] if isinstance(ckpt, dict) and 'model' in ckpt else ckpt
         model_cfg = ckpt.get('model_cfg', {}) if isinstance(ckpt, dict) else {}
@@ -355,6 +431,10 @@ def build_model(
     if fusion_gate_variant.lower() == 'auto':
         fusion_gate_variant = str(model_cfg.get('fusion_gate_variant', 'G8'))
     fusion_gate_variant = fusion_gate_variant.upper()
+    pathway_variant = str(getattr(args, 'pathway_variant', 'V4')).upper()
+    stored_pathway = model_cfg.get('pathway_variant')
+    if stored_pathway is not None and str(stored_pathway).upper() != pathway_variant:
+        raise ValueError(f'Checkpoint pathway {stored_pathway} does not match selected pathway {pathway_variant}')
     adapter_variant = str(getattr(args, 'adapter_variant', 'auto'))
     if adapter_variant.lower() == 'auto':
         adapter_variant = str(model_cfg.get('adapter_variant', 'S0'))
@@ -417,6 +497,7 @@ def build_model(
         fusion_hidden=int(args.fusion_hidden),
         fusion_mode=fusion_mode,
         fusion_gate_variant=fusion_gate_variant,
+        pathway_variant=pathway_variant,
         adapter_variant=adapter_variant,
         static_bottleneck_dim=static_bottleneck_dim,
         use_logit_refiner=bool(use_logit_refiner == 1),
@@ -426,7 +507,9 @@ def build_model(
         surface_refiner_hidden=surface_refiner_hidden,
     )
 
-    if state_override is not None:
+    if paper_runtime:
+        _load_paper_task_state(model, model_state)
+    elif state_override is not None:
         model.load_parameters(state_override)
     elif isinstance(ckpt, dict):
         if prefer_ema == 1 and ('ema_model' in ckpt):
@@ -705,6 +788,9 @@ def _mean(x: np.ndarray) -> float:
 
 def main() -> None:
     args = parse_args()
+    paper_runtime = args.paper_runtime == 1
+    if args.range_donor_map and args.pathway_variant not in {'V3', 'V4'}:
+        raise ValueError('--range_donor_map requires --pathway_variant V3 or V4')
     class_logit_bias_map = parse_class_weight_map(getattr(args, 'class_logit_bias_map', ''))
     secondary_class_weight_map = parse_class_weight_map(getattr(args, 'secondary_class_weight_map', ''))
 
@@ -725,6 +811,8 @@ def main() -> None:
         (out_dir / 'debug').mkdir(exist_ok=True)
 
     device = torch.device(args.device)
+    if paper_runtime:
+        configure_paper_runtime(device)
 
     # Optional one-file bundle mode.  A bundle created by _merge_bundle.py
     # contains: model (single merged model for normal use/few-shot), plus optional
@@ -782,8 +870,11 @@ def main() -> None:
     # Paths
     data_root = Path(args.data_path)
     split = str(args.split)
-    img_dir = data_root / split / 'image'
-    lbl_dir = data_root / split / 'label'
+    storage_split = 'val' if split == 'source_val' and not (data_root / split / 'image').is_dir() else split
+    if storage_split != split and not args.split_file:
+        raise ValueError('--split_file is required when source_val is stored under val')
+    img_dir = data_root / storage_split / 'image'
+    lbl_dir = data_root / storage_split / 'label'
     threed_root = data_root / '3Ddate'
 
     if not img_dir.is_dir():
@@ -791,14 +882,17 @@ def main() -> None:
     if not lbl_dir.is_dir():
         raise FileNotFoundError(f'Label dir not found: {lbl_dir}')
 
-    img_files = sorted([p for p in img_dir.iterdir() if p.suffix.lower() in ['.png', '.jpg', '.jpeg', '.bmp']])
-    if len(img_files) == 0:
-        raise RuntimeError(f'No images in {img_dir}')
+    img_files = ordered_images(img_dir, Path(args.split_file) if args.split_file else None)
+    image_ids = [path.stem for path in img_files]
+    images_by_id = dict(zip(image_ids, img_files))
+    donors = load_range_donors(Path(args.range_donor_map), image_ids) if args.range_donor_map else {}
 
     cm_total = np.zeros((8, 8), dtype=np.int64)
     cm_seam_total = np.zeros((8, 8), dtype=np.int64)
-    bnd_sum = np.zeros((8,), dtype=np.float64)
-    bnd_cnt = np.zeros((8,), dtype=np.float64)
+    image_confusion = []
+    image_seam_confusion = []
+    image_boundary = []
+    image_ignore_pixels = []
     alpha_rows_global: List[Dict[str, object]] = []
     gate_sum_global: List[np.ndarray] = []
     gate_top1_global: List[np.ndarray] = []
@@ -832,11 +926,16 @@ def main() -> None:
         img2d = np.repeat(intensity, 3, axis=2)
         h, w = img2d.shape[:2]
 
-        # 3D path via mapping
-        img3d_path = find_3d_path(str(threed_root), split, img_path.name)
-        img3d = np.array(Image.open(img3d_path).convert('L'), dtype=np.uint8)[:, :, None]
-        if img3d.shape[:2] != img2d.shape[:2]:
-            img3d = np.array(Image.fromarray(img3d.squeeze(-1)).resize((w, h), resample=Image.NEAREST), dtype=np.uint8)[:, :, None]
+        if args.pathway_variant == 'V0':
+            img3d = np.zeros_like(intensity)
+        else:
+            range_source = images_by_id[donors[name]] if donors else img_path
+            img3d_path = find_3d_path(str(threed_root), storage_split, range_source.name)
+            with Image.open(img3d_path) as source:
+                range_image = source.convert('L')
+                if range_image.size != (w, h):
+                    range_image = range_image.resize((w, h), resample=Image.Resampling.NEAREST)
+                img3d = np.array(range_image, dtype=np.uint8)[:, :, None]
 
         intensity_range = np.concatenate([intensity, img3d], axis=-1).astype(np.float32) / 255.0
 
@@ -844,7 +943,7 @@ def main() -> None:
         # oracle-box debug mode is noncanonical and necessarily loads it here.
         gt = None
         if str(args.prompt_mode) == 'gt_box':
-            gt = load_reference_label(lbl_dir, name)
+            gt = load_reference_label(lbl_dir, name, strict=paper_runtime)
             infer_label = gt
         else:
             infer_label = np.zeros((h, w), dtype=np.uint8)
@@ -876,17 +975,19 @@ def main() -> None:
             torch.cuda.synchronize(device)
         infer_times.append(time.perf_counter() - t0)
 
-        # Reference-mask loading, ignore visualization, metrics, and file
-        # saving are intentionally outside the canonical latency scope.
-        prob_fg = foreground_probabilities_from_logits(reconstructed_logits)
+        # Reference-mask loading, optional probabilities, and metrics are outside inference timing.
+        prob_fg = None
+        if float(args.fg_thresh) > 0 or args.save_prob == 1:
+            prob_fg = foreground_probabilities_from_logits(reconstructed_logits)
         if float(args.fg_thresh) > 0:
             max_fg = prob_fg.max(axis=0)
             pred = pred.copy()
             pred[(pred != 0) & (max_fg < float(args.fg_thresh))] = 0
         if gt is None:
-            gt = load_reference_label(lbl_dir, name)
-        pred = pred.copy()
-        pred[gt == int(PAV_IGNORE_INDEX)] = 0
+            gt = load_reference_label(lbl_dir, name, strict=paper_runtime)
+        if not paper_runtime:
+            pred = pred.copy()
+            pred[gt == int(PAV_IGNORE_INDEX)] = 0
 
         # Save (use .bmp for color masks to match your original labels)
         Image.fromarray(label_to_color(pred)).save(out_dir / 'pred_color' / f"{name}.bmp")
@@ -952,17 +1053,14 @@ def main() -> None:
         # Metrics
         cm = confusion_matrix(gt, pred, num_classes=8, ignore_index=int(PAV_IGNORE_INDEX))
         cm_total += cm
+        image_confusion.append(cm)
         seam_mask = seam_band_mask(h, w, tile=int(args.tile_size), stride=int(args.tile_stride), band=int(getattr(args, 'seam_band', 8)))
-        if seam_mask.any():
-            gt_seam = gt.copy(); pred_seam = pred.copy(); gt_seam[~seam_mask] = int(PAV_IGNORE_INDEX)
-            cm_seam_total += confusion_matrix(gt_seam, pred_seam, num_classes=8, ignore_index=int(PAV_IGNORE_INDEX))
-
-        # boundary f1 per class
-        bnd = boundary_f1_per_class(gt, pred, num_classes=8, ignore_index=int(PAV_IGNORE_INDEX))
-        for c in range(8):
-            if not np.isnan(bnd[c]):
-                bnd_sum[c] += float(bnd[c])
-                bnd_cnt[c] += 1.0
+        gt_seam = np.where(seam_mask, gt, PAV_IGNORE_INDEX)
+        cm_seam = confusion_matrix(gt_seam, pred, num_classes=8, ignore_index=PAV_IGNORE_INDEX)
+        cm_seam_total += cm_seam
+        image_seam_confusion.append(cm_seam)
+        image_boundary.append(boundary_counts(gt, pred, n_classes=8, ignore_index=PAV_IGNORE_INDEX))
+        image_ignore_pixels.append(np.count_nonzero(gt == PAV_IGNORE_INDEX))
 
         per = per_class_metrics_from_cm(cm)
 
@@ -1015,10 +1113,8 @@ def main() -> None:
     mcc = float(overall.get('mcc', float('nan')))
     fwiou = float(freq_weighted_iou(per_total.iou, per_total.support))
 
-    bnd_mean = np.full((8,), np.nan, dtype=np.float64)
-    for c in range(8):
-        if bnd_cnt[c] > 0:
-            bnd_mean[c] = bnd_sum[c] / bnd_cnt[c]
+    image_boundary = np.stack(image_boundary)
+    bnd_mean = boundary_f1_from_counts(image_boundary.sum(axis=0))
     bnd_f1_fg = nanmean(bnd_mean[1:])
     crack_dice = float(per_total.dice[1]) if len(per_total.dice) > 1 else float('nan')
     seam_mdice_fg = foreground_mdice_from_cm(cm_seam_total) if cm_seam_total.sum() > 0 else float('nan')
@@ -1115,6 +1211,14 @@ def main() -> None:
     # Save confusion matrices and publication-oriented tables
     np.save(out_dir / 'confusion_matrix.npy', cm_total)
     np.save(out_dir / 'seam_confusion_matrix.npy', cm_seam_total)
+    np.savez_compressed(
+        out_dir / 'per_image_confusion.npz',
+        image_ids=np.asarray(image_ids, dtype=str),
+        confusion=np.stack(image_confusion),
+        seam_confusion=np.stack(image_seam_confusion),
+        boundary=image_boundary,
+        ignore_pixels=np.asarray(image_ignore_pixels, dtype=np.int64),
+    )
     per_class_rows = []
     for cid in range(8):
         per_class_rows.append({'class_id': cid, 'class_name': CLASS_NAMES[cid], 'Dice': float(per_total.dice[cid]), 'BoundaryF1': float(bnd_mean[cid]) if np.isfinite(bnd_mean[cid]) else '', 'SeamDice': (float(per_seam.dice[cid]) if per_seam is not None else ''), 'support': int(per_total.support[cid])})

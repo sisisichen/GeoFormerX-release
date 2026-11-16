@@ -103,9 +103,12 @@ class Fusion2D3D(nn.Module):
         # local residual acts like a cheap edge/relief cue without hard-coded kernels
         return d - torch.nn.functional.avg_pool2d(d, kernel_size=3, stride=1, padding=1)
 
-    def forward(self, intensity_range: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, intensity_range: torch.Tensor, pathway: str = "V4") -> Tuple[torch.Tensor, torch.Tensor]:
         if intensity_range.ndim != 4:
             raise ValueError(f"Fusion2D3D expects (B,C,H,W), got {tuple(intensity_range.shape)}")
+        if pathway == "V0" and intensity_range.shape[1] == 2:
+            intensity = intensity_range[:, 0:1]
+            return intensity.repeat(1, 3, 1, 1), torch.zeros_like(intensity)
         if intensity_range.shape[1] == 2:
             intensity = intensity_range[:, 0:1]
             d = intensity_range[:, 1:2]
@@ -121,6 +124,8 @@ class Fusion2D3D(nn.Module):
                 f"Fusion2D3D expects 2 channels (Intensity,Range) or legacy RGBD, "
                 f"got C={intensity_range.shape[1]}"
             )
+        if pathway in {"V1", "V3"}:
+            return rgb + self.depth_proj(d), torch.ones_like(d)
         if self.mode == "fixed":
             alpha_g = torch.ones((rgb.shape[0], 1, 1, 1), device=rgb.device, dtype=rgb.dtype)
         else:
@@ -574,6 +579,7 @@ class GeoFormerX(nn.Module):
         use_specialist_refiner: bool = False,
         line_refiner_hidden: int = 48,
         surface_refiner_hidden: int = 32,
+        pathway_variant: str = "V4",
         specialist_scale_init: float = 0.10,
         # optional partial unfreeze to use more capacity / VRAM
         unfreeze_encoder_neck: bool = False,
@@ -591,6 +597,9 @@ class GeoFormerX(nn.Module):
         if self.adapter_variant == "S0" and self.static_bottleneck_dim <= 0:
             raise ValueError("static_bottleneck_dim must be positive for S0")
         self.fusion_gate_variant = str(fusion_gate_variant).upper().strip()
+        self.pathway_variant = pathway_variant
+        if pathway_variant not in {"V0", "V1", "V2", "V3", "V4"}:
+            raise ValueError(f"Unknown auxiliary pathway: {pathway_variant}")
 
         # assign Adapter layer position (all layers by default)
         if pos:
@@ -699,6 +708,14 @@ class GeoFormerX(nn.Module):
             surface_hidden=int(surface_refiner_hidden),
             scale_init=float(specialist_scale_init),
         ) if self.use_specialist_refiner else None
+        if pathway_variant != "V4" and not (
+            self.adapter_variant == "S0" and self.static_bottleneck_dim == 42
+            and self.fusion_gate_variant == "G8" and self.fusion_2d3d is not None
+            and self.fusion_2d3d.mode == "hybrid" and self.logit_refiner is not None
+            and int(sam.mask_decoder.num_multimask_outputs) == 7
+            and not self.use_specialist_refiner and not self.use_route_embeddings
+        ):
+            raise ValueError("V0–V3 require the shared G8-D0-S0 architecture and logit refiner")
 
     def save_parameters(self) -> dict:
         r"""save both adapter and mask decoder parameters.
@@ -781,6 +798,8 @@ class GeoFormerX(nn.Module):
     ):
         img, box = data['img'], data['box']
         modal, route = data['modal'], data['route']
+        if self.pathway_variant != "V4" and (img.ndim != 4 or img.shape[1] != 2):
+            raise ValueError("V0–V3 require a two-channel intensity/range input")
         # The raw image is also used by optional logit refiners.  When the
         # w/o Depth ablation disables 2D-3D fusion, drop the depth channel here
         # as well so that no later refiner can accidentally use geometry.
@@ -789,7 +808,8 @@ class GeoFormerX(nn.Module):
             # Optional legacy refinement heads were trained with RGBD-shaped
             # tensors.  Reuse the same model-side adapter without changing any
             # learned layer or checkpoint tensor shape.
-            raw_img_for_refine = torch.cat([img[:, 0:1].repeat(1, 3, 1, 1), img[:, 1:2]], dim=1)
+            q = torch.zeros_like(img[:, 0:1]) if self.pathway_variant in {"V0", "V1", "V2"} else img[:, 1:2]
+            raw_img_for_refine = torch.cat([img[:, 0:1].repeat(1, 3, 1, 1), q], dim=1)
         elif img.ndim == 4 and img.shape[1] == 4 and not self.use_fusion_2d3d:
             raw_img_for_refine = img[:, :3]
 
@@ -842,7 +862,7 @@ class GeoFormerX(nn.Module):
         alpha = None
         if img.shape[1] in (2, 4):
             if self.use_fusion_2d3d and (self.fusion_2d3d is not None):
-                img, alpha = self.fusion_2d3d(img)
+                img, alpha = self.fusion_2d3d(img, self.pathway_variant)
             else:
                 # Drop Range and form SAM's 3-channel interface here.
                 img = img[:, 0:1].repeat(1, 3, 1, 1) if img.shape[1] == 2 else img[:, :3]

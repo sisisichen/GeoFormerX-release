@@ -7,6 +7,13 @@ import sys
 from typing import List, Sequence
 
 
+PAPER_CLASS_LOGIT_OFFSETS = {1: 0.02, 5: 0.01, 6: 0.02}
+PAPER_CLASS_LOGIT_OFFSET_ARG = ",".join(
+    f"{class_id}:{offset}" for class_id, offset in PAPER_CLASS_LOGIT_OFFSETS.items()
+)
+PAPER_FORMAL_CHECKPOINT_SHA256 = "d1faa0fd20fc4625b86913e398740ab87401743049d86e69d404774d1f1dace7"
+
+
 def _s(value) -> str:
     return str(value)
 
@@ -37,6 +44,8 @@ def base_stage_args(
         "--work_dir", work_dir,
         "--task_name", "base",
         "--seed", _s(seed),
+        "--data_seed", _s(seed),
+        "--paper_runtime", "1",
         "--bottleneck_dim", "16",
         "--embedding_dim", "16",
         "--expert_num", "4",
@@ -105,6 +114,7 @@ def base_stage_args(
         "--line_group_ce_lambda", "0.10",
         "--surface_group_ce_lambda", "0.05",
         "--lr_schedule", "flatcosine",
+        "--lr_schedule_unit", "update",
         "--warmup_epochs", "1",
         "--hold_epochs", "32",
         "--min_lr", "0.00001",
@@ -136,8 +146,15 @@ def evaluation_args(
     device: str = "cuda:0",
     device_ids: Sequence[int] = (0,),
     batch_size: int = 10,
+    protocol: str = "paper",
+    pathway: str = "V4",
+    split_file: str | None = None,
+    range_donor_map: str | None = None,
 ) -> List[str]:
-    return [
+    if protocol not in {"paper", "legacy"}:
+        raise ValueError(f"Unsupported evaluation protocol: {protocol}")
+    paper = protocol == "paper"
+    command = [
         python_executable(), "_evaluate_core.py",
         "--data_path", data_path,
         "--split", split,
@@ -149,6 +166,7 @@ def evaluation_args(
         "--bottleneck_dim", "16",
         "--embedding_dim", "16",
         "--fusion_gate_variant", "G8",
+        "--pathway_variant", pathway,
         "--adapter_variant", "S0",
         "--static_bottleneck_dim", "42",
         "--fusion_hidden", "16",
@@ -164,6 +182,8 @@ def evaluation_args(
         "--tta_hflip", "1",
         "--blend", "hann",
         "--prefer_ema", "1",
+        "--paper_runtime", "1" if paper else "0",
+        "--class_logit_bias_map", PAPER_CLASS_LOGIT_OFFSET_ARG if paper else "",
         "--stitch_mode", "logits",
         "--collect_debug", "0",
         "--print_report", "full",
@@ -172,6 +192,11 @@ def evaluation_args(
         "--ckpt", ckpt,
         "--out_dir", out_dir,
     ]
+    if split_file:
+        command.extend(["--split_file", split_file])
+    if range_donor_map:
+        command.extend(["--range_donor_map", range_donor_map])
+    return command
 
 
 def _set_cli_arg(cmd: List[str], name: str, value: str) -> List[str]:
@@ -181,6 +206,24 @@ def _set_cli_arg(cmd: List[str], name: str, value: str) -> List[str]:
         out[index + 1] = str(value)
     else:
         out.extend([name, str(value)])
+    return out
+
+
+PATHWAY_VARIANTS = ("V0", "V1", "V2", "V3", "V4")
+TRAINING_OBJECTIVES = ("full", "ce_dice")
+
+
+def apply_training_objective(cmd: List[str], objective: str) -> List[str]:
+    """Keep the original CE–Dice term and, optionally, omit its auxiliary terms."""
+    if objective not in TRAINING_OBJECTIVES:
+        raise ValueError(f"Unknown training objective: {objective}")
+    out = list(cmd)
+    if objective == "ce_dice":
+        for name in ("crack_ft_lambda", "crack_bnd_lambda", "crack_cldice_lambda",
+                     "line_group_ce_lambda", "surface_group_ce_lambda"):
+            out = _set_cli_arg(out, f"--{name}", "0")
+        for name in ("aux_ft_map", "aux_bnd_map", "aux_cldice_map"):
+            out = _set_cli_arg(out, f"--{name}", "")
     return out
 
 

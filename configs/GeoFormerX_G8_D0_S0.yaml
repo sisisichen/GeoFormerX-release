@@ -1,7 +1,7 @@
 schema: GeoFormerX.canonical_config.v1
 model: GeoFormerX-G8-D0-S0
-paper_title: "GeoFormerX: Parameter-efficient multimodal foundation-model adaptation for structured pavement condition information extraction"
-manuscript_revision: "2026-08-14"
+paper_title: "GeoFormerX: Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement Mapping"
+manuscript_revision: "2026-11-16"
 
 architecture:
   backbone: SAM ViT-B
@@ -26,6 +26,7 @@ architecture:
     foreground_logits: 7
     background_logit: 0.0
     logit_refiner_hidden: 32
+    logit_refiner_direct_range: true
 
 input:
   modalities: [grayscale_intensity, range_coded_raster]
@@ -46,11 +47,15 @@ optimizer:
   batch_size_tiles: 28
   gradient_accumulation: 1
   precision: fp32
+  cuda_matmul_tf32: false
+  cudnn_tf32: true
+  data_seed: same_as_model_seed
   gradient_clip_norm: 1.0
   schedule:
     type: flatcosine
-    warmup_epochs: 1
-    hold_epochs: 32
+    unit: optimizer_update
+    warmup_updates: 750
+    hold_updates: 24000
     min_lr: 0.00001
     decoder_min_lr: 0.0000025
   ema:
@@ -104,6 +109,7 @@ loss:
 
 sampling:
   replacement_weighted: true
+  tiles_per_epoch: 21000
   class_aware_focus_crop_probability: 0.65
   stochastic_flip: false
   stochastic_rotation: false
@@ -117,19 +123,33 @@ data_use:
   validation_split_seed: 2026
 
 evaluation:
-  protocol: GeoFormerX_final_paper_evaluation_v1
+  protocol: GeoFormerX_final_paper_evaluation_v2
   tta_horizontal_flip: true
   tta_merge: mean_1_to_1_after_unflip
+  class_logit_offsets: {1: 0.02, 5: 0.01, 6: 0.02}
+  class_logit_offset_stage: after_flip_average_before_hann_reconstruction
   blend: hann
   hann_1d_floor: 0.001
   reconstruction_denominator_floor: 0.000001
   stitch: logits
   collect_debug: false
+  checkpoint_state: selected_EMA
   decision: argmax_after_weight_normalized_complete_image_reconstruction
   selection_metric: foreground_macro_Dice
+  boundary_tolerance_px: 2
+  boundary_aggregation: pooled_directional_matches
+  seam_half_width_px: 8
+  runtime:
+    precision: fp32
+    deterministic_algorithms: warn_only
+    cudnn_deterministic: true
+    cudnn_benchmark: false
+    cuda_matmul_tf32: false
+    cudnn_tf32: true
 
 outputs:
   semantic_map: eight_class_label_map
+  per_image_confusion: per_image_confusion.npz
   condition_record_schema: GeoFormerX.condition_record.v1
   condition_record_fields: [image_id, model_id, pixel_counts, presence, relative_coverage]
 

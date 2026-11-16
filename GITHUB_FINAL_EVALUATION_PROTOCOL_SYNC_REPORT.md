@@ -1,5 +1,9 @@
 # GitHub Final-Evaluation Protocol Synchronization Report
 
+Historical report for the August 2026 release. It describes evaluation
+protocol v1. The November revision's current evaluator, class offsets, and
+pooled metrics are documented in [Evaluation Protocol](docs/EVALUATION_PROTOCOL.md).
+
 ## Outcome
 
 **PASS.** The public evaluation entry point, configuration, documentation, and

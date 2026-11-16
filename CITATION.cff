@@ -1,16 +1,14 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite the GeoFormerX manuscript and repository."
-title: "GeoFormerX: Parameter-efficient multimodal foundation-model adaptation for structured pavement condition information extraction"
-version: "1.1.0"
-date-released: "2026-08-14"
+title: "GeoFormerX: Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement Mapping"
 type: software
 authors:
-  - family-names: "Bao"
-    given-names: "Longsheng"
   - family-names: "Chen"
     given-names: "Si"
   - family-names: "Bao"
     given-names: "Yuyang"
+  - family-names: "Bao"
+    given-names: "Longsheng"
   - family-names: "Zhao"
     given-names: "Zezheng"
   - family-names: "Zhao"
