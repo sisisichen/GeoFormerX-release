@@ -83,7 +83,7 @@ def main() -> None:
             num_epochs=args.epochs,
             batch_size=args.batch_size,
             seed=args.seed,
-        ), args.ablation), args.objective
+        ), args.ablation, training=True), args.objective
     )
     command.extend(["--pathway_variant", args.pathway])
     if args.source_val_ids:

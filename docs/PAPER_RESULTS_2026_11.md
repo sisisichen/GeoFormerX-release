@@ -1,7 +1,7 @@
 # GeoFormerX November 2026 paper results
 
 These results accompany *GeoFormerX: Parameter-Efficient Multimodal SAM
-Adaptation for Multiclass Pavement Mapping* (November 16, 2026 revision). The
+Adaptation for Multiclass Pavement Mapping* (November 17, 2026 revision). The
 primary GeoFormerX-G8-D0-S0 checkpoint (seed 2028) achieved **0.7605 foreground
 macro Dice** on the fixed 1,000-image PaIR-Pave10K test set. The three training
 seeds 2026, 2027, and 2028 scored 0.7693, 0.7599, and 0.7605, respectively
@@ -16,7 +16,7 @@ range-coded raster. Outputs describe image-space classes and extents; they do
 not establish physical dimensions, severity, external-domain performance, or
 field throughput.
 
-## Seven-model test benchmark (Tables 6 and 7)
+## Seven-model test benchmark (Tables 7 and 10)
 
 The same 1,000 complete test images were used for all seven fixed seed-2028
 checkpoints. Foreground macro Dice is the mean of the seven foreground Dice
@@ -70,7 +70,7 @@ task and internally processes resized 1,024 × 1,024 tiles. These published
 aggregates do not require the repository to redistribute the baselines' model
 weights or their underlying per-image test outputs.
 
-## Paired uncertainty and class-wise contrasts (Table 8)
+## Paired uncertainty
 
 For each of 10,000 bootstrap replicates, sample 1,000 complete images with
 replacement using the same indices for every method (PCG64 seed `20280601`).
@@ -95,6 +95,8 @@ listed baseline and are calculated before rounding scores.
 | DFormer-B | +0.0287 | [−0.0096, 0.0645] | 0.3879 |
 | CWSAM | +0.0577 | [0.0266, 0.0960] | 0.0006 |
 | SAM–LoRA (matched) | +0.0022 | [−0.0279, 0.0218] | 0.8870 |
+
+### Paired class-wise contrasts (Table 11)
 
 | Class | GeoFormerX − FrozenSAM Δ Dice [pointwise 95% CI] | GeoFormerX − SegFormer-B2 Δ Dice [pointwise 95% CI] |
 | --- | ---: | ---: |
@@ -142,6 +144,8 @@ decoder logits. Figures below are mean ± sample SD across seeds 2026–2028.
 | V3 | `I₃ + P(Q)` | paired | 0.7615 ± 0.0038 | 0.5241 ± 0.0026 |
 | V4 (GeoFormerX) | `I₃ + (αS) ⊙ P(Q)` | paired | 0.7633 ± 0.0053 | **0.5375 ± 0.0063** |
 
+### Conditional component effects (Table 5)
+
 | Seed-2028 contrast | Δ FG macro Dice [95% CI] | Δ Crack Dice [95% CI] |
 | --- | ---: | ---: |
 | Gating: V4 − V3 | −0.00144 [−0.02763, 0.02323] | +0.00724 [0.00433, 0.01007] |
@@ -164,7 +168,7 @@ both active Q pathways used the same donor raster. Mean foreground macro Dice
 fell from 0.7620 to 0.5274 for V3 and from 0.7605 to 0.4760 for V4. Crack Dice
 fell from 0.5242 to 0.0150 and from 0.5315 to 0.0134, respectively.
 
-## Training-objective ablation (Table 5)
+## Training-objective ablation (Table 6)
 
 The primary CE–Dice objective retains the class and background weights,
 hard-example mining, sampling, and focused crops. It removes focal-Tversky,
@@ -208,7 +212,9 @@ three corresponding comparisons (mean paired gains 0.0056 ± 0.0043 and
 0.0060 ± 0.0087). The previously selected G8-D0-S0 model was retained for test
 comparisons.
 
-## Measured resources (Table 6)
+## Measured resources
+
+### Deployment profiling (Table 8)
 
 Deployment profiling used one NVIDIA GeForce RTX 4090 D, five independent
 passes with rotated model order, and FP32 with both TF32 settings disabled.
@@ -239,6 +245,8 @@ Full inference files include selected parameters and buffers, with floating
 state in FP32. The GeoFormerX task file was 20.7 MiB and is loaded with the
 357.7-MiB original SAM checkpoint, which can be shared across tasks.
 
+### Training resource profiles (Table 9)
+
 Training profiles used three independent windows of 100 updates following 20
 warm-up updates, with checkpoint, optimizer, scheduler, EMA, and random state
 restored and a physical/effective batch size of 28. Profiles retain native
@@ -254,7 +262,7 @@ peak allocated memory is the maximum across windows.
 | CMX | 691.8 ± 3.6 | 14,517.1 |
 | SAM–LoRA, unmerged | 505.6 ± 2.2 | 11,378.4 |
 
-## Independent expert agreement (Table 9)
+## Independent expert agreement (Table 12)
 
 The manuscript reports that three pavement experts independently annotated
 the same 13 test images without access to the model predictions, dataset

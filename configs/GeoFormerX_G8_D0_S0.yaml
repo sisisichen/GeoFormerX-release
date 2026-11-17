@@ -1,7 +1,7 @@
 schema: GeoFormerX.canonical_config.v1
 model: GeoFormerX-G8-D0-S0
 paper_title: "GeoFormerX: Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement Mapping"
-manuscript_revision: "2026-11-16"
+manuscript_revision: "2026-11-17"
 
 architecture:
   backbone: SAM ViT-B

@@ -227,7 +227,9 @@ def apply_training_objective(cmd: List[str], objective: str) -> List[str]:
     return out
 
 
-def apply_ablation_variant(cmd: List[str], variant: str = "full") -> List[str]:
+def apply_ablation_variant(
+    cmd: List[str], variant: str = "full", *, training: bool = False,
+) -> List[str]:
     """Resolve compact architecture controls used in the manuscript screening."""
     value = str(variant or "full").lower().strip().replace("-", "_")
     out = list(cmd)
@@ -239,7 +241,12 @@ def apply_ablation_variant(cmd: List[str], variant: str = "full") -> List[str]:
     if value in {"no_geometry_gate", "g0"}:
         return _set_cli_arg(out, "--fusion_gate_variant", "G0")
     if value in {"moe_adapter", "m0"}:
-        return _set_cli_arg(out, "--adapter_variant", "M0")
+        out = _set_cli_arg(out, "--adapter_variant", "M0")
+        if training:
+            out = _set_cli_arg(out, "--moe_lb_coef", "0.01")
+            out = _set_cli_arg(out, "--moe_ent_coef", "0.01")
+            out = _set_cli_arg(out, "--moe_warmup_epochs", "5")
+        return out
     if value in {"decoder_only", "a0"}:
         return _set_cli_arg(out, "--adapter_variant", "A0")
     raise ValueError(f"Unsupported ablation variant: {variant}")

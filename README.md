@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue)](pyproject.toml) [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) [![Model Card](https://img.shields.io/badge/model-card-informational)](MODEL_CARD.md) [![Citation](https://img.shields.io/badge/citation-CFF-lightgrey)](CITATION.cff)
 
-Official PyTorch implementation of **GeoFormerX: Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement Mapping** (November 16, 2026 revision).
+Official PyTorch implementation of **GeoFormerX: Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement Mapping** (November 17, 2026 revision).
 
 GeoFormerX maps paired grayscale intensity (`I`) and range-coded (`Q`) pavement images into eight classes. The range-coded raster contains digital numbers; the model does not estimate physical depths, dimensions, or volumes.
 
@@ -16,7 +16,7 @@ GeoFormerX maps paired grayscale intensity (`I`) and range-coded (`Q`) pavement 
 
 ## Visual Overview
 
-**Fig. 1. GeoFormerX processing pipeline.** The paper model is `G8-D0-S0` (`V4` in the auxiliary-input study). D0 predicts seven foreground logits, refines them using `I` and `Q`, and prepends a fixed zero background logit. Horizontal-flip averaging, fixed class offsets, and Hann-weighted reconstruction yield the complete-image map.
+**Fig. 1. GeoFormerX processing pipeline.** Panels (a)–(d) show the paired intensity and range rasters, their tiles, and the full-tile prompt. Panel (e) shows G8 fusion, S0 adaptation, D0 decoding, and paired-input refinement. Panel (f) shows horizontal-flip averaging, fixed class offsets, and Hann-weighted reconstruction.
 
 <div align="center">
   <a href="assets/figures/fig1_overall_architecture.png"><img src="assets/figures/fig1_overall_architecture.png" alt="Figure 1. The GeoFormerX pipeline, from paired raster tiles through G8, S0, D0, and full-image reconstruction." width="100%"></a>
@@ -30,7 +30,7 @@ GeoFormerX maps paired grayscale intensity (`I`) and range-coded (`Q`) pavement 
 
 ## Data and Evaluation Design
 
-**Fig. 3. PaIR-Pave10K partition.** The study uses 7,000 training images and 1,000 source-validation images for development and checkpoint selection. Another 1,000 images are reserved; the fixed checkpoints are evaluated on the remaining 1,000 test images.
+**Fig. 3. PaIR-Pave10K partition and evaluation workflow.** Panel (a) shows the 7,000 training, 1,000 source-validation, 1,000 reserved, and 1,000 test images. Panel (b) shows which subsets are used for model training, checkpoint selection, and final evaluation.
 
 <div align="center">
   <a href="assets/figures/fig3_data_partition.png"><img src="assets/figures/fig3_data_partition.png" alt="Figure 3. The 7,000 training, 1,000 source-validation, 1,000 reserved, and 1,000 test images and their roles." width="100%"></a>
@@ -38,7 +38,7 @@ GeoFormerX maps paired grayscale intensity (`I`) and range-coded (`Q`) pavement 
 
 ## Architecture Comparisons
 
-**Fig. 4. Three-seed source-validation comparisons.** Each panel varies one component: the G8/G4 descriptor, the D0/D1 decoder, or the S0/M0 adapter. Lines connect the same training seed. Scores are pooled foreground macro Dice over 1,000 complete source-validation images.
+**Fig. 4. Three-seed source-validation comparisons.** Panels (a)–(c) vary the G8/G4 descriptor, the D0/D1 decoder, and the S0/M0 adapter, respectively. Lines connect the same training seed. Scores are pooled foreground macro Dice over 1,000 complete source-validation images.
 
 <div align="center">
   <a href="assets/figures/fig4_architecture_screening.png"><img src="assets/figures/fig4_architecture_screening.png" alt="Figure 4. Three paired seed comparisons for the gate descriptor, decoder, and adapter." width="100%"></a>
@@ -62,7 +62,7 @@ GeoFormerX achieved **0.7633 ± 0.0053** foreground macro Dice across seeds 2026
 
 In the matched three-seed input study, simple fusion with zero direct `Q` in the refiner (`V1`) had the highest mean foreground macro Dice (0.7651). The full model (`V4`) had the highest mean Crack Dice (0.5375). The CE–Dice objective had higher mean macro Dice than the full objective (0.7682 vs. 0.7633); the full objective had higher mean Boundary-F1 (0.7220 vs. 0.7151).
 
-**Fig. 5. Qualitative comparison.** One fixed test image shows the intensity and range rasters, the reference labels, and predictions from six methods. All panels use the same image coordinates and class palette.
+**Fig. 5. Qualitative comparison on test image DL2D00006080.** Panels (a)–(c) show the intensity raster, range-coded raster, and dataset labels. Panels (d)–(i) show GeoFormerX, intensity-only FrozenSAM, CMX, DFormer-B, CWSAM, and matched SAM–LoRA. All masks use the same image coordinates and class palette.
 
 <div align="center">
   <a href="assets/figures/fig5_test_qualitative.png"><img src="assets/figures/fig5_test_qualitative.png" alt="Figure 5. Paired input, reference labels, and six model predictions for the same test image." width="100%"></a>

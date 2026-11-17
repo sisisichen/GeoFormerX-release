@@ -1,7 +1,7 @@
 # GeoFormerX Canonical Training Protocol
 
 This document records the `GeoFormerX-G8-D0-S0` recipe and the matched
-ablation controls for the 2026-11-16 manuscript. The public entry point uses
+ablation controls for the 2026-11-17 manuscript. The public entry point uses
 [`geoformerx_recipe.py`](../geoformerx_recipe.py), with the same values recorded
 in [`configs/GeoFormerX_G8_D0_S0.yaml`](../configs/GeoFormerX_G8_D0_S0.yaml).
 
@@ -116,10 +116,24 @@ adapters, and refiner. V1 and V2 still carry Q information through their
 logits. Use `--pathway V0` for Table 4's intensity-only control; the historical
 `--ablation no_range` also disables the refiner and is a different experiment.
 
-For Table 5 use `--objective ce_dice` with the default V4. It retains the
+For Table 6 use `--objective ce_dice` with the default V4. It retains the
 weighted CE with OHEM and the original foreground soft Dice, while disabling
 focal-Tversky, boundary Dice, clDice, and both group CE terms. Use the same
 initialization seed and training data for the full-objective comparison.
+
+### G8–D0–M0 training (Figure 4)
+
+Use `--ablation moe_adapter` for the G8–D0–M0 run. It sets
+`--moe_ent_coef 0.01` and `--moe_lb_coef 0.01` with a five-epoch ramp.
+
+```bash
+python train.py --data_path data/pavement_rgbd --checkpoint checkpoints/sam --source_val_ids path/to/source_val.txt --ablation moe_adapter --seed 2028 --work_dir runs/geoformerx_m0_seed2028
+```
+
+Use the same audited source-validation list and a separate run directory for
+each seed (2026, 2027, and 2028). Add `--dry_run` to inspect the resolved
+training command. Figure 4 reports complete-image source-validation scores
+after selecting the EMA checkpoint on the 3,000 fixed source-validation tiles.
 
 ## Formal seeds
 

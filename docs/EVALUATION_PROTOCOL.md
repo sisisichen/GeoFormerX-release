@@ -1,7 +1,7 @@
 # GeoFormerX evaluation and paired statistics
 
 This document defines `GeoFormerX_final_paper_evaluation_v2`, the public
-GeoFormerX accuracy path for the 2026-11-16 manuscript. See the [paper
+GeoFormerX accuracy path for the 2026-11-17 manuscript. See the [paper
 results](PAPER_RESULTS_2026_11.md) for comparator protocols and reported
 measurements.
 

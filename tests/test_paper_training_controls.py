@@ -1,8 +1,11 @@
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
+import train
 from data.dataset import PavementMultiClassTileDB
 from geoformerx_recipe import apply_training_objective, base_stage_args
 from model.geoformerx import Fusion2D3D
@@ -43,6 +46,30 @@ def test_ce_dice_command_preserves_sampling_weights_and_removes_auxiliaries():
         "--aux_bnd_map": "",
         "--aux_cldice_map": "",
     }
+
+
+@pytest.mark.parametrize(("ablation", "adapter", "coefficient"), [
+    ("moe_adapter", "M0", "0.01"),
+    ("full", "S0", "0.0"),
+])
+def test_dry_run_activates_routing_regularizers_only_for_m0(
+    ablation, adapter, coefficient, monkeypatch, capsys,
+):
+    monkeypatch.setattr(sys, "argv", ["train.py", "--ablation", ablation, "--dry_run"])
+    train.main()
+    lines = capsys.readouterr().out.splitlines()
+    command = shlex.split(next(line for line in lines if "_train_stage.py" in line))
+    for flag, value in {
+        "--adapter_variant": adapter,
+        "--moe_lb_coef": coefficient,
+        "--moe_ent_coef": coefficient,
+    }.items():
+        assert command.count(flag) == 1
+        assert command[command.index(flag) + 1] == value
+    if adapter == "M0":
+        assert command[command.index("--moe_warmup_epochs") + 1] == "5"
+    else:
+        assert "--moe_warmup_epochs" not in command
 
 
 def test_source_val_dataset_excludes_other_images_and_validates_membership():

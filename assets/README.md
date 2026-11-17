@@ -1,6 +1,6 @@
 # Paper Figures
 
-These PNGs accompany the November 16, 2026 revision of *GeoFormerX:
+These PNGs accompany the November 17, 2026 caption revision of *GeoFormerX:
 Parameter-Efficient Multimodal SAM Adaptation for Multiclass Pavement
 Mapping*. They appear in paper order in the [repository README](../README.md).
 Select any figure there to open the full-resolution PNG.
@@ -14,7 +14,6 @@ Select any figure there to open the full-resolution PNG.
 | [5](figures/fig5_test_qualitative.png) | Qualitative comparison on a fixed test image |
 | [6](figures/fig6_expert_comparison.png) | Expert and model delineations on three selected images |
 
-Figures 1–5 use the manuscript's embedded PNGs. Figure 6 is a raster export
-of the embedded drawing with the same framing as the manuscript. The
-older Figure 5–7 filenames are retained for August 2026 links; the table
-above is the figure set for the November revision.
+Figures 1–6 were rasterized from the drawings embedded in the caption revision
+at the proportions used in the manuscript. The older Figure 5–7 filenames
+are retained for August 2026 links.
